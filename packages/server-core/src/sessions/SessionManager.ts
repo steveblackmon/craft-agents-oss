@@ -127,6 +127,14 @@ import { spawnedSessionOptions, spawnRequestError } from './spawn-options'
 import { planProjectMove, type ProjectChange, type ProjectMoveNode } from './project-move'
 import { runGit } from '../services/git'
 import { addTurnUsage, branchStartTotals, type BranchParent } from './turn-usage'
+import {
+  getRuntimeBusyReason,
+  resolveIdleDisposeMs,
+  resolveMaxLiveRuntimes,
+  resolveSweepIntervalMs,
+  runtimeHoldForToolStart,
+  selectRuntimeEvictions,
+} from './runtime-eviction'
 
 // Import from server-core domain utilities
 import { sanitizeForTitle, shouldActivateBrowserOverlay, normalizeBrowserToolName, rollbackFailedBranchCreation, releaseBrowserOwnershipOnForcedStop } from '@craft-agent/server-core/domain'
@@ -897,6 +905,8 @@ interface ManagedSession {
   backgroundTaskRegistry: Map<string, RunningBackgroundTask>
   // Whether messages have been loaded from disk (for lazy loading)
   messagesLoaded: boolean
+  /** Once released, a missing history is never treated as a new empty session. */
+  messagesReleased?: boolean
   // Pending auth request tracking (for unified auth flow)
   pendingAuthRequestId?: string
   pendingAuthRequest?: AuthRequest
@@ -1009,6 +1019,16 @@ interface ManagedSession {
   thinkingTrace?: DecisionResult
   /** Suggestions answer for the current request and the candidates it used, for the follow-up line. */
   suggestionTrace?: { trace: SuggestionTrace; used: Set<string> }
+  // Idle runtime eviction (electinfo/ops#549). Runtime-only, never persisted.
+  // Last time anything touched the runtime: a send, a turn start/stop, any agent event.
+  /** Last history access; separate from subprocess activity. */
+  lastMessageAccessAt?: number
+  messageAccessVersion?: number
+  lastRuntimeActivityAt?: number
+  // Tool holds (ScheduleWakeup / Monitor / CronCreate) keyed by hold key → expiry ms.
+  runtimeHolds?: Map<string, number>
+  // Background shells launched in the live subprocess that have not completed or been killed.
+  liveBackgroundShells?: Set<string>
 }
 
 const PI_SDK_MESSAGE_ID_CACHE_LIMIT = 256
@@ -1408,6 +1428,16 @@ export class SessionManager implements ISessionManager {
    * until it is queued, steered or has started its turn (see `sendMessage`).
    */
   private admissionTails: Map<string, Promise<void>> = new Map()
+  /**
+   * Idle runtime eviction (electinfo/ops#549). Sessions whose runtime (agent
+   * subprocess + MCP pool + pool server) has been idle for `idleDisposeMs` are
+   * disposed by a periodic sweep; the next message rebuilds the runtime lazily
+   * via getOrCreateAgent. `maxLiveRuntimes` optionally caps live runtimes (LRU).
+   */
+  private readonly idleDisposeMs: number = resolveIdleDisposeMs()
+  private readonly maxLiveRuntimes: number = resolveMaxLiveRuntimes()
+  private runtimeSweepTimer?: ReturnType<typeof setInterval>
+  private runtimeSweepInFlight?: Promise<string[]>
   /** Monotonic clock to ensure strictly increasing message timestamps */
   private lastTimestamp = 0
 
@@ -1934,6 +1964,9 @@ export class SessionManager implements ISessionManager {
   private setProcessing(managed: ManagedSession, processing: boolean): void {
     const was = managed.isProcessing
     managed.isProcessing = processing
+    // Turn boundaries count as activity so the idle clock starts at turn end,
+    // not at the (possibly hours-old) message that started a long turn.
+    managed.lastRuntimeActivityAt = Date.now()
     if (!was && processing) {
       sessionRuntimeHooks.onSessionStarted()
     } else if (was && !processing) {
@@ -2599,6 +2632,9 @@ export class SessionManager implements ISessionManager {
         this.setupConfigWatcher(workspace.rootPath, workspace.id)
       }
 
+      // Reap idle session runtimes (electinfo/ops#549)
+      this.startRuntimeSweeper()
+
       // Signal fast-path readiness so the first window can open immediately.
       // Session discovery (disk I/O that can block on cloud-evicted files) runs
       // in the background behind sessionsGate — see loadSessionsFromDiskAsync.
@@ -2757,14 +2793,28 @@ export class SessionManager implements ISessionManager {
     this.enqueuePersist(managed)
   }
 
+  private canInitializeEmptyHistory(managed: ManagedSession): boolean {
+    return (managed.messageCount ?? 0) === 0
+      && !managed.messagesReleased
+      && managed.messages.length === 0
+      && !managed.sdkSessionId
+      && !existsSync(getSessionFilePath(managed.workspace.rootPath, managed.id))
+  }
+
   // Cold-persist hydration. Mirrors the messages/queue-recovery half of
   // loadMessagesFromDisk but skips the metadata field syncs. Sets
   // messagesLoaded=true so subsequent persistSession calls take the fast path.
   // Subsequent ensureMessagesLoaded calls also short-circuit, which is fine —
   // queue recovery has already run here.
   private hydrateMessagesForColdPersist(managed: ManagedSession): void {
+    managed.lastMessageAccessAt = Date.now()
+    managed.messageAccessVersion = (managed.messageAccessVersion ?? 0) + 1
     sessionLog.debug(`Cold-load triggered for persistSession on ${managed.id}`)
-    const stored = loadStoredSession(managed.workspace.rootPath, managed.id)
+    const stored = sessionPersistenceQueue.getLatestSnapshot(managed.id)
+      ?? loadStoredSession(managed.workspace.rootPath, managed.id)
+    if (!stored && !this.canInitializeEmptyHistory(managed)) {
+      throw new Error(`Cannot hydrate session ${managed.id}: history unavailable`)
+    }
     if (stored) {
       managed.messages = (stored.messages || []).map(storedToMessage)
       managed.tokenUsage = stored.tokenUsage
@@ -2783,6 +2833,7 @@ export class SessionManager implements ISessionManager {
       // Queue recovery: find orphaned queued messages from crash/restart and re-queue them.
       const orphanedQueued = managed.messages.filter(m =>
         m.role === 'user' && m.isQueued === true
+        && !managed.messageQueue.some(entry => entry.messageId === m.id)
       )
       if (orphanedQueued.length > 0) {
         sessionLog.info(`Recovering ${orphanedQueued.length} queued message(s) for session ${managed.id}`)
@@ -2810,7 +2861,7 @@ export class SessionManager implements ISessionManager {
 
   // Build the StoredSession snapshot and hand it to the persistence queue.
   // Caller must ensure `managed.messagesLoaded` is true.
-  private enqueuePersist(managed: ManagedSession): void {
+  private enqueuePersist(managed: ManagedSession): boolean {
     try {
       // Filter out transient status messages (progress indicators like "Compacting...")
       // Error messages are now persisted with rich fields for diagnostics
@@ -2829,8 +2880,10 @@ export class SessionManager implements ISessionManager {
 
       // Queue for async persistence with debouncing
       sessionPersistenceQueue.enqueue(storedSession)
+      return true
     } catch (error) {
       sessionLog.error(`Failed to queue session ${managed.id} for persistence:`, error)
+      return false
     }
   }
 
@@ -2896,6 +2949,8 @@ export class SessionManager implements ISessionManager {
       sessionLog.warn(`Cannot complete auth request - session ${sessionId} not found`)
       return
     }
+
+    if (!managed.messagesLoaded) this.hydrateMessagesForColdPersist(managed)
 
     // Find and update the pending auth-request message
     const authMessage = managed.messages.find(m =>
@@ -2979,6 +3034,7 @@ export class SessionManager implements ISessionManager {
         if (pending.type !== 'credential' && pending.sourceSlug === sourceSlug) requestId = pending.requestId
       } else {
         const boundId = bound.get(managed.id)
+        if (boundId && !managed.messagesLoaded) this.hydrateMessagesForColdPersist(managed)
         if (boundId && managed.messages.some(m =>
           m.role === 'auth-request' && m.authRequestId === boundId && m.authStatus === 'pending')) {
           requestId = boundId
@@ -3237,6 +3293,8 @@ export class SessionManager implements ISessionManager {
    * to load messages simultaneously.
    */
   private async ensureMessagesLoaded(managed: ManagedSession): Promise<void> {
+    managed.lastMessageAccessAt = Date.now()
+    managed.messageAccessVersion = (managed.messageAccessVersion ?? 0) + 1
     if (managed.messagesLoaded) return
 
     // Deduplicate concurrent loads - return existing promise if already loading
@@ -3259,7 +3317,11 @@ export class SessionManager implements ISessionManager {
    * Internal: Load messages from disk storage into the managed session.
    */
   private async loadMessagesFromDisk(managed: ManagedSession): Promise<void> {
-    const storedSession = loadStoredSession(managed.workspace.rootPath, managed.id)
+    const storedSession = sessionPersistenceQueue.getLatestSnapshot(managed.id)
+      ?? loadStoredSession(managed.workspace.rootPath, managed.id)
+    if (!storedSession && !this.canInitializeEmptyHistory(managed)) {
+      throw new Error(`Cannot hydrate session ${managed.id}: history unavailable`)
+    }
     if (storedSession) {
       managed.messages = (storedSession.messages || []).map(storedToMessage)
       managed.tokenUsage = storedSession.tokenUsage
@@ -3286,6 +3348,7 @@ export class SessionManager implements ISessionManager {
       // Queue recovery: find orphaned queued messages from crash/restart and re-queue them
       const orphanedQueued = managed.messages.filter(m =>
         m.role === 'user' && m.isQueued === true
+        && !managed.messageQueue.some(entry => entry.messageId === m.id)
       )
       if (orphanedQueued.length > 0) {
         sessionLog.info(`Recovering ${orphanedQueued.length} queued message(s) for session ${managed.id}`)
@@ -3911,6 +3974,220 @@ export class SessionManager implements ISessionManager {
     managed.backendRuntimeSignature = undefined
     managed.backendRestartSignature = undefined
     unregisterSessionScopedToolCallbacks(sessionId)
+
+    // Anything that lived inside the old subprocess is gone with it: drop tool
+    // holds and live-shell tracking, and flip still-running background tasks to
+    // `orphaned` so a later "status?" query never reports them as running.
+    managed.runtimeHolds?.clear()
+    managed.liveBackgroundShells?.clear()
+    const now = Date.now()
+    for (const info of managed.backgroundTaskRegistry.values()) {
+      if (info.status === 'running') {
+        info.status = 'orphaned'
+        info.completedAt = now
+      }
+    }
+  }
+
+  /** True when the session holds an agent subprocess, MCP pool, or pool server. */
+  private hasLiveRuntime(managed: ManagedSession): boolean {
+    return !!(managed.agent || managed.mcpPool || managed.poolServer)
+  }
+
+  /** Why this session's runtime must stay up, or null when it may be disposed. */
+  private getRuntimeBusyReason(managed: ManagedSession, now = Date.now()): string | null {
+    let pendingPermissions = 0
+    for (const meta of this.pendingPermissionRequests.values()) {
+      if (meta.sessionId === managed.id) pendingPermissions++
+    }
+    let runningTasks = 0
+    for (const info of managed.backgroundTaskRegistry.values()) {
+      if (info.status === 'running') runningTasks++
+    }
+    let agentProcessing = false
+    try {
+      agentProcessing = managed.agent?.isProcessing?.() === true
+    } catch {
+      agentProcessing = false
+    }
+    return getRuntimeBusyReason({
+      isProcessing: managed.isProcessing,
+      stopRequested: managed.stopRequested,
+      hasRefreshLock: this.agentRefreshLocks.has(managed.id),
+      queuedMessages: managed.messageQueue.length,
+      agentProcessing,
+      pendingPermissionRequests: pendingPermissions,
+      pendingAuthRequest: !!managed.pendingAuthRequestId,
+      pendingAutoRetry: !!managed.autoRetryTimer,
+      runningBackgroundTasks: runningTasks,
+      liveBackgroundShells: managed.liveBackgroundShells?.size ?? 0,
+      holdUntil: managed.runtimeHolds?.values() ?? [],
+      idleForMs: now - (managed.lastRuntimeActivityAt ?? managed.lastMessageAt),
+    }, now)
+  }
+
+  /**
+   * Record runtime activity for idle eviction and track subprocess-resident
+   * background work (shells, ScheduleWakeup / Monitor / CronCreate) that must
+   * keep the runtime alive between turns. Called for every agent event.
+   */
+  private noteRuntimeActivity(managed: ManagedSession, event: AgentEvent): void {
+    const now = Date.now()
+    managed.lastRuntimeActivityAt = now
+
+    switch (event.type) {
+      case 'tool_start': {
+        const hold = runtimeHoldForToolStart(event.toolName, event.toolUseId, event.input, now)
+        if (!hold) break
+        if ('clear' in hold) {
+          managed.runtimeHolds?.delete(hold.clear)
+        } else {
+          const holds = (managed.runtimeHolds ??= new Map())
+          holds.set(hold.key, Math.max(holds.get(hold.key) ?? 0, hold.until))
+        }
+        break
+      }
+      case 'shell_backgrounded':
+        (managed.liveBackgroundShells ??= new Set()).add(event.shellId)
+        break
+      case 'shell_killed':
+        managed.liveBackgroundShells?.delete(event.shellId)
+        break
+      case 'task_completed':
+        // Background Bash completions arrive as task notifications keyed by the shell id.
+        managed.liveBackgroundShells?.delete(event.taskId)
+        break
+    }
+
+    if (managed.runtimeHolds?.size) {
+      for (const [key, until] of managed.runtimeHolds) {
+        if (until <= now) managed.runtimeHolds.delete(key)
+      }
+    }
+  }
+
+  /**
+   * Dispose a session's runtime if it is still not busy. Serialized through
+   * `agentRefreshLocks`, so a send that arrives mid-dispose waits in
+   * getOrCreateAgent → tryRefreshAgentRuntime and then rebuilds lazily.
+   * Returns true when the runtime was disposed.
+   */
+  private async evictManagedRuntime(managed: ManagedSession, reason: string): Promise<boolean> {
+    if (!this.hasLiveRuntime(managed)) return false
+    const busy = this.getRuntimeBusyReason(managed)
+    if (busy) {
+      sessionLog.info(`Keeping runtime for ${managed.id} (${reason}): ${busy}`)
+      return false
+    }
+
+    const idleForMs = Date.now() - (managed.lastRuntimeActivityAt ?? managed.lastMessageAt)
+    const work = this.disposeManagedAgentRuntime(managed, reason)
+    const tracked = work.then(() => undefined, () => undefined)
+    this.agentRefreshLocks.set(managed.id, tracked)
+    try {
+      await work
+    } finally {
+      if (this.agentRefreshLocks.get(managed.id) === tracked) {
+        this.agentRefreshLocks.delete(managed.id)
+      }
+    }
+    sessionLog.info(`Disposed runtime for session ${managed.id} (${reason}, idle ${Math.round(idleForMs / 1000)}s)`)
+    return true
+  }
+
+  /** History eviction uses the runtime idle threshold, but not its LRU cap.
+   * GUI-only sessions have no runtime and must still be swept. Every await is
+   * followed by a synchronous recheck, so a reader/send during a flush wins.
+   */
+  private async releaseIdleMessages(managed: ManagedSession, now: number): Promise<boolean> {
+    const accessVersion = managed.messageAccessVersion
+    const canRelease = () => managed.messagesLoaded
+      && managed.messageAccessVersion === accessVersion
+      && this.sessions.get(managed.id) === managed
+      && this.idleDisposeMs > 0
+      && !this.hasLiveRuntime(managed)
+      && now - Math.max(managed.lastMessageAccessAt ?? 0,
+        managed.lastRuntimeActivityAt ?? managed.lastMessageAt) >= this.idleDisposeMs
+      && !this.getRuntimeBusyReason(managed, now)
+      && !this.isSessionBeingViewed(managed.id, managed.workspace.id)
+      && !managed.isAsyncOperationOngoing
+      && !this.messageLoadingPromises.has(managed.id)
+    if (!canRelease()) return false
+    // Snapshot even unqueued late notifications before releasing. This writes
+    // once per idle release, avoiding a second dirty-state bookkeeping system.
+    if (!this.enqueuePersist(managed)) return false
+    await this.flushSession(managed.id)
+    if (!canRelease() || sessionPersistenceQueue.hasUnflushed(managed.id)) return false
+    const count = managed.messages.length
+    managed.messages = []
+    managed.messagesLoaded = false
+    managed.messagesReleased = true
+    sessionLog.info(`Released ${count} messages for idle session ${managed.id}`)
+    return true
+  }
+
+  /**
+   * One eviction pass: dispose idle runtimes, then enforce the live-runtime cap.
+   * Overlapping calls share the in-flight pass. Returns the disposed session ids.
+   */
+  async sweepIdleRuntimes(now = Date.now()): Promise<string[]> {
+    if (this.runtimeSweepInFlight) return this.runtimeSweepInFlight
+    const pass = (async () => {
+      const live = [...this.sessions.values()].filter(m => this.hasLiveRuntime(m))
+      const picks = selectRuntimeEvictions(
+        live.map(m => ({
+          id: m.id,
+          lastActivityAt: m.lastRuntimeActivityAt ?? m.lastMessageAt,
+          busyReason: this.getRuntimeBusyReason(m, now),
+        })),
+        now,
+        this.idleDisposeMs,
+        this.maxLiveRuntimes,
+      )
+      const disposed: string[] = []
+      for (const pick of picks) {
+        const managed = this.sessions.get(pick.id)
+        if (!managed) continue
+        try {
+          if (await this.evictManagedRuntime(managed, pick.reason)) disposed.push(pick.id)
+        } catch (error) {
+          sessionLog.warn(`Runtime eviction failed for ${pick.id}: ${error instanceof Error ? error.message : error}`)
+        }
+      }
+      if (disposed.length > 0) {
+        sessionLog.info(`Runtime sweep disposed ${disposed.length} runtime(s); ${live.length - disposed.length} live`)
+      }
+      for (const managed of this.sessions.values()) {
+        try {
+          await this.releaseIdleMessages(managed, now)
+        } catch (error) {
+          sessionLog.warn(`Message release failed for ${managed.id}: ${error instanceof Error ? error.message : error}`)
+        }
+      }
+      return disposed
+    })()
+    this.runtimeSweepInFlight = pass
+    try {
+      return await pass
+    } finally {
+      this.runtimeSweepInFlight = undefined
+    }
+  }
+
+  private startRuntimeSweeper(): void {
+    if (this.runtimeSweepTimer) return
+    if (this.idleDisposeMs <= 0 && this.maxLiveRuntimes <= 0) {
+      sessionLog.info('Idle runtime eviction disabled (CRAFT_SESSION_IDLE_DISPOSE_MS=0, no CRAFT_MAX_LIVE_RUNTIMES)')
+      return
+    }
+    const intervalMs = resolveSweepIntervalMs(this.idleDisposeMs > 0 ? this.idleDisposeMs : 60_000)
+    this.runtimeSweepTimer = setInterval(() => {
+      void this.sweepIdleRuntimes().catch(error => {
+        sessionLog.warn(`Runtime sweep failed: ${error instanceof Error ? error.message : error}`)
+      })
+    }, intervalMs)
+    this.runtimeSweepTimer.unref?.()
+    sessionLog.info(`Idle runtime eviction on: idle=${this.idleDisposeMs}ms, maxLive=${this.maxLiveRuntimes || 'unlimited'}, sweep=${intervalMs}ms`)
   }
 
   /**
@@ -4168,7 +4445,12 @@ export class SessionManager implements ISessionManager {
         managed.poolServer = new McpPoolServer(managed.mcpPool, { debug: (msg) => sessionLog.debug(msg) })
         managed.mcpPool.onToolsChanged = () => managed.poolServer?.notifyToolsChanged()
         poolServerUrl = await managed.poolServer.start()
-        await managed.mcpPool.sync(mcpServers) // Ensure pool has tools before SDK connects
+        // Include apiServers: API-type sources are in-process SDK MCP servers that
+        // must be registered in the pool too, or the HTTP pool server exposes none
+        // of them to the SDK subprocess — every api_<slug> tool goes missing while
+        // MCP-type sources still work. setSourceServers() (reload/enable paths)
+        // already passes both; the initial startup sync must match.
+        await managed.mcpPool.sync(mcpServers, apiServers) // Ensure pool has MCP + API tools before SDK connects
       }
 
       // Per-session env overrides
@@ -4365,6 +4647,7 @@ export class SessionManager implements ISessionManager {
       }) as AgentInstance
 
       sessionLog.info(`Created ${provider} agent for session ${managed.id} (model: ${backendContext.resolvedModel})${managed.sdkSessionId ? ' (resuming)' : ''}`)
+      managed.lastRuntimeActivityAt = Date.now()
 
       // ============================================================
       // Post-construction: debug callback, auth callback, postInit()
@@ -5552,6 +5835,14 @@ export class SessionManager implements ISessionManager {
       // Notify all windows for this workspace
       this.sendEvent({ type: 'session_archived', sessionId }, managed.workspace.id)
       this.emitUnreadSummaryChanged()
+      // Release the agent subprocess + MCP servers (electinfo/ops#549). A busy
+      // runtime (turn, background work, prompts) is kept; the idle sweep reaps it
+      // later. Unarchive needs nothing: the next message rebuilds lazily.
+      try {
+        await this.evictManagedRuntime(managed, 'archive')
+      } catch (error) {
+        sessionLog.warn(`Failed to dispose runtime for archived session ${sessionId}: ${error instanceof Error ? error.message : error}`)
+      }
     }
   }
 
@@ -5891,6 +6182,10 @@ export class SessionManager implements ISessionManager {
     this.sendEvent({ type: 'async_operation', sessionId, isOngoing: true }, managed.workspace.id)
 
     try {
+      await this.flushSession(sessionId)
+      if (sessionPersistenceQueue.hasUnflushed(sessionId)) {
+        return { success: false, error: 'Session has unflushed writes' }
+      }
       // Load session directly from disk (already in correct format)
       const storedSession = loadStoredSession(managed.workspace.rootPath, sessionId)
       if (!storedSession) {
@@ -5955,6 +6250,10 @@ export class SessionManager implements ISessionManager {
     this.sendEvent({ type: 'async_operation', sessionId, isOngoing: true }, managed.workspace.id)
 
     try {
+      await this.flushSession(sessionId)
+      if (sessionPersistenceQueue.hasUnflushed(sessionId)) {
+        return { success: false, error: 'Session has unflushed writes' }
+      }
       // Load session directly from disk (already in correct format)
       const storedSession = loadStoredSession(managed.workspace.rootPath, sessionId)
       if (!storedSession) {
@@ -6179,6 +6478,8 @@ export class SessionManager implements ISessionManager {
     // Only mark as read if not currently processing
     // (user is viewing but we want to wait for processing to complete)
     if (managed.isProcessing) return
+
+    await this.ensureMessagesLoaded(managed)
 
     let needsPersist = false
     const updates: { lastReadMessageId?: string; hasUnread?: boolean } = {}
@@ -6425,6 +6726,7 @@ export class SessionManager implements ISessionManager {
 
       // Check if we can also update sdkCwd (safe if no SDK interaction yet)
       // Conditions: no messages sent AND no agent created yet (no SDK session)
+      if (!managed.messagesLoaded) this.hydrateMessagesForColdPersist(managed)
       const shouldUpdateSdkCwd =
         managed.messages.length === 0 &&
         !managed.sdkSessionId &&
@@ -6499,6 +6801,9 @@ export class SessionManager implements ISessionManager {
       return
     }
 
+    if (!managed.messagesLoaded) this.hydrateMessagesForColdPersist(managed)
+    managed.lastMessageAccessAt = Date.now()
+    managed.messageAccessVersion = (managed.messageAccessVersion ?? 0) + 1
     const message = managed.messages.find(m => m.id === messageId)
     if (!message) {
       sessionLog.warn(`Cannot update message: message ${messageId} not found in session ${sessionId}`)
@@ -6522,6 +6827,9 @@ export class SessionManager implements ISessionManager {
       return
     }
 
+    if (!managed.messagesLoaded) this.hydrateMessagesForColdPersist(managed)
+    managed.lastMessageAccessAt = Date.now()
+    managed.messageAccessVersion = (managed.messageAccessVersion ?? 0) + 1
     const message = managed.messages.find(m => m.id === messageId)
     if (!message) {
       sessionLog.warn(`Cannot add annotation: message ${messageId} not found in session ${sessionId}`)
@@ -6588,6 +6896,9 @@ export class SessionManager implements ISessionManager {
       return
     }
 
+    if (!managed.messagesLoaded) this.hydrateMessagesForColdPersist(managed)
+    managed.lastMessageAccessAt = Date.now()
+    managed.messageAccessVersion = (managed.messageAccessVersion ?? 0) + 1
     const message = managed.messages.find(m => m.id === messageId)
     if (!message) {
       sessionLog.warn(`Cannot update annotation: message ${messageId} not found in session ${sessionId}`)
@@ -6662,6 +6973,9 @@ export class SessionManager implements ISessionManager {
       return
     }
 
+    if (!managed.messagesLoaded) this.hydrateMessagesForColdPersist(managed)
+    managed.lastMessageAccessAt = Date.now()
+    managed.messageAccessVersion = (managed.messageAccessVersion ?? 0) + 1
     const message = managed.messages.find(m => m.id === messageId)
     if (!message) {
       sessionLog.warn(`Cannot remove annotation: message ${messageId} not found in session ${sessionId}`)
@@ -6752,6 +7066,18 @@ export class SessionManager implements ISessionManager {
       })
     }
 
+    // Close the session's MCP clients (stdio children). The pool is owned here,
+    // not by the agent: PiAgent.destroy() deliberately leaves it open, so without
+    // this every stdio MCP server of a deleted Pi session outlived the delete.
+    if (managed.mcpPool) {
+      managed.mcpPool.disconnectAll().catch(err => {
+        sessionLog.warn(`Failed to disconnect MCP pool for ${sessionId}: ${err instanceof Error ? err.message : err}`)
+      })
+    }
+    managed.agent = null
+    managed.poolServer = undefined
+    managed.mcpPool = undefined
+
     // Cancel any pending source-activation auto-retry timer (craft-agents-oss#804).
     if (managed.autoRetryTimer) {
       clearTimeout(managed.autoRetryTimer)
@@ -6814,6 +7140,10 @@ export class SessionManager implements ISessionManager {
      */
     rpcContext?: { callerClientId?: string },
   ): Promise<void> {
+    // Mark activity before the first await so an idle sweep cannot pick this
+    // session while the message waits for admission or is persisted (electinfo/ops#549).
+    const managed = this.sessions.get(sessionId)
+    if (managed) managed.lastRuntimeActivityAt = Date.now()
     await this.sendInSlot(this.reserveAdmission(sessionId), endAdmission =>
       this.sendAdmittedMessage(endAdmission, sessionId, message, attachments, storedAttachments, options, existingMessageId, _isAuthRetry, onAck, rpcContext))
   }
@@ -8138,6 +8468,7 @@ export class SessionManager implements ISessionManager {
    */
   private takeQueuedTurn(managed: ManagedSession): ManagedSession['messageQueue'][number] {
     const sessionId = managed.id
+    if (!managed.messagesLoaded) this.hydrateMessagesForColdPersist(managed)
     const first = managed.messageQueue.shift()!
     // Mid-turn messages: entries judged to continue this one are replayed with it as one turn.
     const merged: typeof managed.messageQueue = []
@@ -8248,6 +8579,7 @@ export class SessionManager implements ISessionManager {
     if (reported) return reported
     const toolUseId = managed.backgroundTaskRegistry.get(taskId)?.toolUseId
     if (!toolUseId) return undefined
+    if (!managed.messagesLoaded) this.hydrateMessagesForColdPersist(managed)
     const launch = managed.messages.find(message => message.toolUseId === toolUseId && message.toolResult)
     return launch?.toolResult ? launchOutputFile(launch.toolResult, taskId) : undefined
   }
@@ -8290,6 +8622,9 @@ export class SessionManager implements ISessionManager {
     if (this.keepBackgroundTasksAlive) return
     const managed = this.sessions.get(sessionId)
     if (!managed) return
+    // Background shells die with the per-turn subprocess too; stop counting them
+    // as live work for idle eviction.
+    managed.liveBackgroundShells?.clear()
     const now = Date.now()
     let orphaned = 0
     for (const info of managed.backgroundTaskRegistry.values()) {
@@ -9267,6 +9602,10 @@ export class SessionManager implements ISessionManager {
     const sessionId = managed.id
     const workspaceId = managed.workspace.id
     this.notifySessionActivity(sessionId)
+    this.noteRuntimeActivity(managed, event)
+    // Late background notifications can arrive after an idle release. Hydrate
+    // synchronously before appending so persistence never clobbers old history.
+    if (!managed.messagesLoaded) this.hydrateMessagesForColdPersist(managed)
 
     switch (event.type) {
       case 'text_delta':
@@ -10898,6 +11237,11 @@ export class SessionManager implements ISessionManager {
    */
   cleanup(): void {
     sessionLog.info('Cleaning up resources...')
+
+    if (this.runtimeSweepTimer) {
+      clearInterval(this.runtimeSweepTimer)
+      this.runtimeSweepTimer = undefined
+    }
 
     // Stop all ConfigWatchers (file system watchers)
     for (const [path, watcher] of this.configWatchers) {

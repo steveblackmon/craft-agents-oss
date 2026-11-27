@@ -6,8 +6,11 @@ import { toPortablePath } from '../utils/paths.js'
 import { createSessionHeader, makeSessionPathPortable, readSessionHeader, rewriteSessionHeader } from './jsonl.js'
 import { debug } from '../utils/debug.js'
 
+type WriteResult = 'written' | 'failed' | 'cancelled'
+
 interface PendingWrite {
   data: StoredSession
+  cancelled?: boolean
   timer: ReturnType<typeof setTimeout>
 }
 
@@ -62,6 +65,10 @@ class SessionPersistenceQueue {
   private pending = new Map<string, PendingWrite>()
   /** Per session: its last write, which the next one waits for (removed once nothing waits). */
   private writeChains = new Map<string, Promise<void>>()
+  /** Per session: writes queued or running. Unlike `writeChains`, it drops to zero before the write's promise settles. */
+  private queuedWrites = new Map<string, number>()
+  /** Per session: the snapshot being written, so `cancel` can invalidate it. */
+  private activeEntries = new Map<string, PendingWrite>()
   private lastWrittenHeaderSignature = new Map<string, string>()
   private debounceMs: number
 
@@ -88,7 +95,19 @@ class SessionPersistenceQueue {
 
   /** Run `op` once the session's previous write has settled; the next one waits for it in turn. */
   private serialize(sessionId: string, op: () => Promise<void>): Promise<void> {
-    const run = (this.writeChains.get(sessionId) ?? Promise.resolve()).then(op)
+    this.queuedWrites.set(sessionId, (this.queuedWrites.get(sessionId) ?? 0) + 1)
+    const counted = async () => {
+      try {
+        await op()
+      } finally {
+        const left = (this.queuedWrites.get(sessionId) ?? 1) - 1
+        if (left > 0) this.queuedWrites.set(sessionId, left)
+        else this.queuedWrites.delete(sessionId)
+      }
+    }
+    // Nothing ahead: start now, so the pending snapshot is taken before the caller resumes
+    const previous = this.writeChains.get(sessionId)
+    const run = previous ? previous.then(counted) : counted()
     const settled = run.catch(() => { /* reported by the caller; the next write still runs */ })
     this.writeChains.set(sessionId, settled)
     void settled.then(() => {
@@ -101,11 +120,13 @@ class SessionPersistenceQueue {
    * Write a session to disk immediately in JSONL format.
    * Uses atomic write (write-to-temp-then-rename) to prevent corruption on crash.
    */
-  private async write(sessionId: string): Promise<void> {
+  private async write(sessionId: string): Promise<WriteResult> {
     const entry = this.pending.get(sessionId)
-    if (!entry) return
+    if (!entry) return 'written'
 
     this.pending.delete(sessionId)
+    clearTimeout(entry.timer)
+    this.activeEntries.set(sessionId, entry)
 
     try {
       const { data } = entry
@@ -170,25 +191,49 @@ class SessionPersistenceQueue {
 
       const tmpFile = filePath + '.tmp'
       await writeFile(tmpFile, lines.join('\n') + '\n', 'utf-8')
-      // On Windows, rename fails if target exists. Delete first for cross-platform compatibility.
-      try { await unlink(filePath) } catch { /* ignore if doesn't exist */ }
-      await rename(tmpFile, filePath)
+      if (entry.cancelled) return 'cancelled'
+      // POSIX rename replaces atomically: readers must never see a missing file.
+      try {
+        await rename(tmpFile, filePath)
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        if (process.platform !== 'win32' || (code !== 'EEXIST' && code !== 'EPERM')) throw error
+        // Compatibility fallback only on platforms that cannot replace a file.
+        if (entry.cancelled) return 'cancelled'
+        await unlink(filePath)
+        if (entry.cancelled) return 'cancelled'
+        await rename(tmpFile, filePath)
+      }
       debug(`[PersistenceQueue] Wrote session ${sessionId}`)
+      return 'written'
     } catch (error) {
+      // Retain the snapshot for retry. An eviction must never mistake a failed
+      // write for a durable history. A newer queued snapshot takes precedence.
+      if (entry.cancelled) return 'cancelled'
+      if (!this.pending.has(sessionId)) this.pending.set(sessionId, entry)
       console.error(`[PersistenceQueue] Failed to write session ${sessionId}:`, error)
+      return 'failed'
+    } finally {
+      if (this.activeEntries.get(sessionId) === entry) this.activeEntries.delete(sessionId)
     }
   }
 
   /**
    * Write a session's pending snapshot now, after its writes in progress (none pending: just wait
-   * for those). Resolves once everything queued for the session before the call is on disk.
+   * for those). Resolves once nothing is pending for the session, snapshots enqueued during the
+   * flush included, or a write failed (its snapshot is retained for the next flush).
    */
   async flush(sessionId: string): Promise<void> {
-    const entry = this.pending.get(sessionId)
-    if (entry) clearTimeout(entry.timer)
-    if (!entry && !this.writeChains.has(sessionId)) return
-    // write() takes whatever snapshot is pending when its turn comes (none: nothing to do)
-    await this.serialize(sessionId, () => this.write(sessionId))
+    while (true) {
+      const entry = this.pending.get(sessionId)
+      if (entry) clearTimeout(entry.timer)
+      if (!entry && !this.writeChains.has(sessionId)) return
+      let result = 'written' as WriteResult
+      // write() takes whatever snapshot is pending when its turn comes (none: nothing to do)
+      await this.serialize(sessionId, async () => { result = await this.write(sessionId) })
+      // Drain snapshots enqueued meanwhile too; stop on failure rather than retrying forever.
+      if (result === 'failed' || !this.pending.has(sessionId)) return
+    }
   }
 
   /**
@@ -238,6 +283,8 @@ class SessionPersistenceQueue {
    * Cancel a pending write for a session (e.g., when deleting the session).
    */
   cancel(sessionId: string): void {
+    const active = this.activeEntries.get(sessionId)
+    if (active) active.cancelled = true
     const entry = this.pending.get(sessionId)
     if (entry) {
       clearTimeout(entry.timer)
@@ -261,6 +308,22 @@ class SessionPersistenceQueue {
    */
   hasPending(sessionId: string): boolean {
     return this.pending.has(sessionId)
+  }
+
+  /** Latest whole-history snapshot for synchronous read-modify-write callers.
+   * Prefer queued/in-flight state to disk, which may still contain an older
+   * history. Return a new top-level object so metadata edits cannot mutate a
+   * snapshot whose serialization has already started. Nested messages and plan
+   * state remain shared; this is not a deep clone.
+   */
+  getLatestSnapshot(sessionId: string): StoredSession | undefined {
+    const entry = this.pending.get(sessionId) ?? this.activeEntries.get(sessionId)
+    return entry && !entry.cancelled ? { ...entry.data } : undefined
+  }
+
+  /** Pending, failed (retained for retry), or queued/currently writing to disk. */
+  hasUnflushed(sessionId: string): boolean {
+    return this.pending.has(sessionId) || this.queuedWrites.has(sessionId)
   }
 
   /**
