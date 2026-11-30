@@ -26,9 +26,22 @@ import type {
   StopBackgroundTaskResult,
   BoundPr,
   PrMonitorState,
+  ProjectMoveResult,
+  SessionProjectState,
 } from '@craft-agent/shared/protocol'
 import type { SessionBundle, DispatchMode } from '@craft-agent/shared/sessions'
 import type { EventSink } from '../transport'
+
+/**
+ * How a session took a message: it `started` a turn (the session was idle), was `queued`
+ * behind the running turn, or was `steered` into it.
+ */
+export type MessageAdmission = 'started' | 'queued' | 'steered'
+
+export interface AdmittedMessage {
+  messageId: string
+  outcome: MessageAdmission
+}
 
 export interface ISessionManager {
   // ---------------------------------------------------------------------------
@@ -58,6 +71,10 @@ export interface ISessionManager {
     options?: CreateSessionOptions,
     internal?: { emitCreatedEvent?: boolean },
   ): Promise<Session>
+  /** Announce a session to the workspace's clients (`session_created`), except `exclude` (a client id). */
+  notifySessionCreated(workspaceId: string, sessionId: string, options?: { exclude?: string }): void
+  /** One completion outside any session, on the connection's mini model (Crafty's Rewrite and Translate). */
+  runUtilityCompletion(workspaceId: string, prompt: string, options?: { llmConnection?: string; model?: string }): Promise<string>
   /** Resolved working directory of a live session (Tasks Conductor uses it so children inherit
    *  the orchestrator's cwd). */
   getSessionWorkingDirectory(sessionId: string): string | undefined
@@ -118,7 +135,10 @@ export interface ISessionManager {
     sessionId: string,
     opts?: { parentSessionId?: string },
   ): Promise<{ labelId: string } | undefined>
-  setSessionProjectId(sessionId: string, projectId: string | null): Promise<void>
+  /** Move chats and the chats nested under them to a project (see SessionManager.setSessionProjectId). */
+  setSessionProjectId(sessionId: string, projectId: string | null, additionalSessionIds?: readonly string[]): Promise<ProjectMoveResult>
+  /** Put chats back as a project move found them (Undo). */
+  restoreSessionProjects(sessionId: string, states: readonly SessionProjectState[]): Promise<ProjectMoveResult>
   setKanbanColumn(sessionId: string, column: string | null): Promise<void>
   setTaskNodeCount(sessionId: string, count: number): Promise<void>
   adoptGeneratedTaskOrchestrator(
@@ -131,7 +151,7 @@ export interface ISessionManager {
     taskSlug: string,
     reconcile?: { name?: string; projectId?: string; workingDirectory?: string; model?: string; llmConnection?: string; permissionMode?: PermissionMode },
   ): Promise<boolean>
-  setSessionConnection(sessionId: string, connectionSlug: string): Promise<void>
+  setSessionConnection(sessionId: string, connectionSlug: string, switchAccount?: boolean): Promise<void>
   updateSessionModel(sessionId: string, workspaceId: string, model: string | null, connection?: string): Promise<void>
 
   // ---------------------------------------------------------------------------
@@ -146,9 +166,22 @@ export interface ISessionManager {
     options?: SendMessageOptions,
     existingMessageId?: string,
     _isAuthRetry?: boolean,
-    onAck?: (messageId: string) => void,
+    onAck?: (messageId: string, outcome: MessageAdmission) => void,
     rpcContext?: { callerClientId?: string },
   ): Promise<void>
+  /**
+   * Hand a message to a session without waiting for its turn. Resolves once the message is on
+   * disk and admitted (started a turn, or was queued or steered); rejects if it wasn't. For
+   * callers that must not block on a turn: agent-to-agent messages, messaging bindings, plan
+   * acceptance. A failure after admission is reported on the session and ends that turn.
+   */
+  admitMessage(
+    sessionId: string,
+    message: string,
+    attachments?: FileAttachment[],
+    storedAttachments?: StoredAttachment[],
+    options?: SendMessageOptions,
+  ): Promise<AdmittedMessage>
   cancelProcessing(sessionId: string, silent?: boolean): Promise<void>
   /** What a background task of the session has written so far, digested; null when there is nothing to read. */
   getBackgroundTaskOutput(sessionId: string, taskId: string, kind?: 'agent' | 'shell' | 'workflow'): Promise<BackgroundTaskOutput | null>
@@ -179,6 +212,10 @@ export interface ISessionManager {
   // Permissions & credentials
   // ---------------------------------------------------------------------------
 
+  /**
+   * Answer a pending permission prompt. False when it isn't pending (already answered elsewhere)
+   * or the agent is gone. A delivered answer is announced to every client as `permission_resolved`.
+   */
   respondToPermission(
     sessionId: string,
     requestId: string,
@@ -206,7 +243,8 @@ export interface ISessionManager {
    * so the plan can actually run without per-tool prompts.
    *
    * Used by the messaging gateway so Telegram/WhatsApp accept buttons produce
-   * the same server-side effect as the desktop accept button.
+   * the same server-side effect as the desktop accept button. Resolves once the
+   * message is admitted (see admitMessage), not after the plan has run.
    */
   acceptPlan(sessionId: string, planPath?: string): Promise<void>
 
