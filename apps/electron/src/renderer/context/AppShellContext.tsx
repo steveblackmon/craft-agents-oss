@@ -10,6 +10,7 @@ import * as React from 'react'
 import { createContext, useContext, useCallback } from 'react'
 import { useAtomValue } from 'jotai'
 import type { ChatDisplayHandle } from '@/components/app-shell/ChatDisplay'
+import type { FileOpenHandler } from '@craft-agent/ui'
 import type {
   Session,
   Workspace,
@@ -65,6 +66,9 @@ export interface AppShellContextType {
   labels?: import('@craft-agent/shared/labels').LabelConfig[]
   /** Callback when session labels change */
   onSessionLabelsChange?: (sessionId: string, labels: string[]) => void
+  /** Projects and batched assignment for the session multi-select panel. */
+  projectMenuOptions?: import('@/components/app-shell/ProjectMenuItems').SessionMenuProjectOption[]
+  onSetSessionProjects?: (sessionIds: string[], projectId: string | null) => void
   /**
    * Open All Sessions scoped to a task: replaces the view's label filter (and project
    * filter when given) with the task's scope — the same user-clearable header-chip
@@ -112,7 +116,7 @@ export interface AppShellContextType {
   ) => void
 
   // File/URL handlers - these can open in tabs or external apps
-  onOpenFile: (path: string) => void
+  onOpenFile: FileOpenHandler
   onOpenUrl: (url: string) => void
 
   // Workspace

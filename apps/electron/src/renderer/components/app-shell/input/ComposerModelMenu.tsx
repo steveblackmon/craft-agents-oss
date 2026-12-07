@@ -30,7 +30,7 @@ const MENU_GROUP_LABEL = 'px-2 pt-2 pb-1 text-label-sm font-medium text-tertiary
 const ITEM_NAME = 'text-label font-medium'
 const ITEM_DESCRIPTION = 'text-label-sm text-tertiary'
 
-interface ComposerModelMenuProps {
+export interface ComposerModelMenuProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   connectionUnavailable: boolean
@@ -38,6 +38,8 @@ interface ComposerModelMenuProps {
   effectiveConnection: string | undefined
   effectiveConnectionDetails: LlmConnectionWithStatus | null
   currentConnectionDetails: LlmConnectionWithStatus | null
+  accountSwitchTargets?: LlmConnectionWithStatus[]
+  disableAccountSwitch?: boolean
   connectionsByProvider: Array<[string, LlmConnectionWithStatus[]]>
   connectionDefaultModel: string | null
   pickerMode: PickerMode
@@ -46,14 +48,23 @@ interface ComposerModelMenuProps {
   availableModels: Array<ModelDefinition | string>
   isEmptySession: boolean
   onModelChange: (model: string, connection?: string) => void
-  onConnectionChange?: (connectionSlug: string) => void
+  onConnectionChange?: (connectionSlug: string, switchAccount?: boolean) => void
   onToggleVision: ToggleModelVision
   thinkingLevel: ThinkingLevel
   thinkingDisabled: boolean
   onThinkingLevelChange?: (level: ThinkingLevel) => void
-  contextDisplay: ReturnType<typeof getContextDisplay>
-  contextLabels: ReturnType<typeof getContextDisplayLabels>
+  /** The context-usage footer; left out when not given (Crafty's short sessions). */
+  contextDisplay?: ReturnType<typeof getContextDisplay>
+  contextLabels?: ReturnType<typeof getContextDisplayLabels>
   isCompacting?: boolean
+  /**
+   * Radix's modal menu blocks pointer events outside it. Crafty's click-through window passes
+   * false: there, a blocked panel reads as the pointer leaving it, and the next click falls through
+   * to the app underneath.
+   */
+  modal?: boolean
+  /** Restyles the trigger chip (Crafty's quieter, smaller one). */
+  triggerClassName?: string
 }
 
 /** Per-model image-input toggle (pi_compat connections only). */
@@ -102,6 +113,8 @@ export function ComposerModelMenu({
   effectiveConnection,
   effectiveConnectionDetails,
   currentConnectionDetails,
+  accountSwitchTargets = [],
+  disableAccountSwitch,
   connectionsByProvider,
   connectionDefaultModel,
   pickerMode,
@@ -118,12 +131,14 @@ export function ComposerModelMenu({
   contextDisplay,
   contextLabels,
   isCompacting,
+  modal,
+  triggerClassName,
 }: ComposerModelMenuProps) {
   const { t } = useTranslation()
   const availableThinkingLevels = THINKING_LEVELS
 
   return (
-    <DropdownMenu open={open} onOpenChange={onOpenChange}>
+    <DropdownMenu open={open} onOpenChange={onOpenChange} modal={modal}>
       <Tooltip>
         <TooltipTrigger asChild>
           <DropdownMenuTrigger asChild>
@@ -133,6 +148,7 @@ export function ComposerModelMenu({
                 COMPOSER_CHIP,
                 // Truncates first when the toolbar runs out of room (FreeFormInput right group)
                 'shrink gap-1 pl-2.5 pr-2',
+                triggerClassName,
                 // Tooltip and menu triggers share this node, so its data-state is the tooltip's
                 open && 'bg-fill-hover text-foreground',
                 connectionUnavailable && 'text-destructive hover:text-destructive',
@@ -287,6 +303,25 @@ export function ComposerModelMenu({
                 <div className={MENU_GROUP_LABEL}>
                   <span>{t('chat.usingConnection', { name: currentConnectionDetails.name })}</span>
                 </div>
+                {onConnectionChange && accountSwitchTargets.length > 0 && (
+                  <DropdownMenuSub>
+                    <StyledDropdownMenuSubTrigger disabled={disableAccountSwitch} className="min-h-6">
+                      {t('chat.modelPicker.switchAccount')}
+                    </StyledDropdownMenuSubTrigger>
+                    <StyledDropdownMenuSubContent className="min-w-[220px]">
+                      {accountSwitchTargets.map(conn => (
+                        <StyledDropdownMenuItem
+                          key={conn.slug}
+                          className="min-h-6 gap-2"
+                          onSelect={() => onConnectionChange(conn.slug, true)}
+                        >
+                          <ConnectionIcon connection={conn} size={14} />
+                          <span className="truncate">{conn.name}</span>
+                        </StyledDropdownMenuItem>
+                      ))}
+                    </StyledDropdownMenuSubContent>
+                  </DropdownMenuSub>
+                )}
                 <StyledDropdownMenuSeparator className="my-1" />
               </>
             )}
@@ -369,7 +404,7 @@ export function ComposerModelMenu({
         )}
 
         {/* Context usage footer - snapshot-aware occupancy, not cumulative billing. */}
-        {contextDisplay.visible && (
+        {contextDisplay?.visible && contextLabels && (
           <>
             <StyledDropdownMenuSeparator className="my-1" />
             <div className="px-2 py-1.5 select-none">

@@ -241,6 +241,9 @@ export const SpawnSessionSchema = z.object({
     .describe('Reasoning level for the new session. Silently ignored on non-reasoning models (e.g. gpt-4o, gemini-2.5-flash). Omit to inherit the workspace default.'),
   labels: z.array(z.string()).optional().describe('Labels for the new session'),
   workingDirectory: z.string().optional().describe('Working directory for the new session'),
+  projectId: z.string().optional().describe('Workspace project id to bind the new session to. Inherits the project working directory unless overridden.'),
+  codingMode: z.boolean().optional().describe('Start the new session in Coding mode (true) or the default mode (false). Omit to inherit the spawning session\'s mode.'),
+  worktreePath: z.string().optional().describe('Absolute path of an existing git worktree or checkout for the new session to work in. Starts it in Coding mode there; fails if the path is not inside a git work tree. Use instead of workingDirectory.'),
   attachments: z.array(z.object({
     path: z.string().describe('Absolute file path on disk'),
     name: z.string().optional().describe('Display name (defaults to file basename)'),
@@ -478,7 +481,9 @@ Opens a browser window for the user to sign in with their Slack account.
 
 Opens a browser window for the user to sign in with their Microsoft account.
 
-**Supported services:** Outlook, Calendar, OneDrive, Teams, SharePoint
+**Supported services:** Outlook, Calendar, OneDrive, Teams, SharePoint (\`api.microsoftService\`), or custom Microsoft Graph scopes (\`api.microsoftScopes\`)
+
+Signs in with the built-in Microsoft app unless the source sets its own app registration: \`api.microsoftOAuthClientId\`, plus \`api.microsoftTenantId\` for a single-tenant app.
 
 **IMPORTANT:** After calling this tool, execution will be paused while OAuth completes.`,
 
@@ -631,7 +636,9 @@ Use this to delegate tasks to parallel sessions — research, analysis, drafts, 
 Call with help=true first to discover available connections, models, and sources.
 When spawning, the 'prompt' parameter is required.
 
-Optional overrides: \`model\`, \`llmConnection\`, \`permissionMode\`, \`thinkingLevel\`, \`enabledSourceSlugs\`, \`labels\`, \`workingDirectory\`. Omitted fields inherit from the spawning session or the workspace default.
+Optional overrides: \`model\`, \`llmConnection\`, \`permissionMode\`, \`thinkingLevel\`, \`enabledSourceSlugs\`, \`labels\`, \`workingDirectory\`, \`projectId\`, \`codingMode\`. Omitted fields inherit from the spawning session or the workspace default.
+
+For coding work in parallel, give the child its own worktree: create it first (e.g. \`git worktree add ../<repo>-<branch> -b <branch>\` from the repository), then pass its path as \`worktreePath\`. The child starts in Coding mode in that checkout, so its edits never collide with yours.
 
 \`thinkingLevel\` is silently ignored on non-reasoning models (e.g. gpt-4o, gemini-2.5-flash) — the SDK drops the reasoning param rather than erroring. Use it when you want to force deeper reasoning on a supported model, or set it to \`off\` when spawning a session that doesn't need to think.
 
@@ -858,8 +865,8 @@ export type AgentProfile = 'default' | 'coding';
 
 /**
  * Session tools a `coding` profile keeps, and the condition each one needs. Everything else
- * (session labels/status/archive, board tasks, inter-session and gateway messaging, config/skill
- * validation, template/sandbox helpers, `decide`, preferences) serves desktop workflows and is dropped.
+ * (archiving sessions, board tasks, messaging-gateway channels, config/skill validation,
+ * template/sandbox helpers, `decide`, preferences) serves desktop workflows and is dropped.
  * - `always`: kept in every coding session (feature flags and settings still apply)
  * - `sources`: kept while the session has at least one enabled source (auth + MCP resources)
  * - `project`: kept while the session is bound to a project
@@ -875,6 +882,12 @@ export const CODING_PROFILE_TOOLS: Readonly<Record<string, 'always' | 'sources' 
   spawn_session: 'always',
   get_session_info: 'always',
   list_sessions: 'always',
+  // Reporting back: a spawned child (a `worktreePath` child is a Coding session) sets `needs-review`
+  // and messages its parent, any session can answer a message it receives, and Tasks-board and
+  // label/status automations work as in other sessions (craft-agents-oss#1180, #1120).
+  send_agent_message: 'always',
+  set_session_status: 'always',
+  set_session_labels: 'always',
   // PR tools are core to Coding mode; each returns a clean "unavailable" result off a GitHub checkout
   // (no async git gating — see plan D7), so they are always offered there (and only there: CODING_ONLY_TOOLS).
   pr_status: 'always',
