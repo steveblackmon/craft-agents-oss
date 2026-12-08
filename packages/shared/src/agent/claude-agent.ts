@@ -1727,9 +1727,14 @@ export class ClaudeAgent extends BaseAgent {
         // Bash permission logic is in PreToolUse where it actually executes.
         // Selectively disable tools - file tools are disabled (use MCP), web/code controlled by settings
         disallowedTools,
-        // No plugins — skills are handled by BaseAgent.chat() via read-before-execute
-        // (the model reads SKILL.md files directly, enforced by PrerequisiteManager)
-        plugins: [],
+        // Plugins: load local plugin directories listed in CRAFT_SDK_PLUGIN_PATHS
+        // (colon-separated absolute paths). Unset/empty => no plugins, which keeps
+        // the default where skills are handled by BaseAgent.chat() read-before-execute.
+        plugins: (process.env.CRAFT_SDK_PLUGIN_PATHS ?? '')
+          .split(':')
+          .map((p) => p.trim())
+          .filter((p) => p.length > 0)
+          .map((path) => ({ type: 'local' as const, path })),
       };
 
       // Capture the binary path the SDK will actually use (Electron-bundled custom
