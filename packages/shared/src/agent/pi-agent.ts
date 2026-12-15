@@ -18,6 +18,7 @@ import { createInterface, type Interface as ReadlineInterface } from 'node:readl
 import type { AgentEvent } from '@craft-agent/core/types';
 import type { FileAttachment } from '../utils/files.ts';
 import { getProxyEnvVars } from '../config/proxy-env.ts';
+import { withStartupManagedAuthEnv } from '../config/llm-connections.ts';
 
 import type {
   BackendConfig,
@@ -160,6 +161,29 @@ interface PendingEphemeralRequest<T> {
 }
 
 /**
+ * The Pi subprocess's environment. The Pi SDK authenticates from it, and its agent runs shell
+ * commands with it, so it never carries a connection's credentials from process.env: the auth
+ * variables Craft manages are at their startup values (the user's own). The session's own
+ * values (a Bedrock connection's IAM keys) go in after that.
+ */
+export function buildPiSubprocessEnv(input: {
+  envOverrides?: Record<string, string>;
+  awsEnv: Record<string, string>;
+  sessionDir?: string;
+}): NodeJS.ProcessEnv {
+  return {
+    ...withStartupManagedAuthEnv(process.env),
+    ...getProxyEnvVars(),
+    ...input.envOverrides,
+    ...input.awsEnv,
+    // Pass session dir for cross-process toolMetadataStore
+    ...(input.sessionDir ? { CRAFT_SESSION_DIR: input.sessionDir } : {}),
+    // Propagate debug mode
+    CRAFT_DEBUG: (process.argv.includes('--debug') || process.env.CRAFT_DEBUG === '1') ? '1' : '0',
+  };
+}
+
+/**
  * Backend implementation using the Pi coding agent SDK via subprocess.
  *
  * Spawns a pi-agent-server subprocess and communicates via JSONL protocol.
@@ -190,6 +214,13 @@ export class PiAgent extends BaseAgent {
 
   // State
   private _isProcessing: boolean = false;
+  /**
+   * The subprocess reported this turn's agent run (`agent_start`) and not its end yet. A steer
+   * reaches the turn only then: pi-agent-server handles its stdin concurrently and creates its
+   * Pi session while handling the prompt, so a steer sent earlier is dropped ("Steer ignored —
+   * no active session") although redirect() reported it delivered.
+   */
+  private agentRunActive = false;
   private abortReason?: AbortReason;
   /** Aborted when the current turn stops; tool checks started in the turn watch it. */
   private turnAbort = new AbortController();
@@ -505,9 +536,11 @@ export class PiAgent extends BaseAgent {
     // Retrieve auth credentials for the subprocess.
     // Custom endpoint mode must NOT fall back to global API keys — keyless local endpoints
     // are valid, and non-local endpoints should fail explicitly instead of using unrelated creds.
+    // Neither may a connection of another provider: the legacy key is an Anthropic key.
     const piAuth = await this.getPiAuth();
     const isCustomEndpointMode = !!runtime.customEndpoint;
-    const legacyApiKey = (!piAuth && !isCustomEndpointMode) ? await this.getApiKey() : undefined;
+    const mayUseLegacyKey = !runtime.piAuthProvider || runtime.piAuthProvider === 'anthropic';
+    const legacyApiKey = (!piAuth && !isCustomEndpointMode && mayUseLegacyKey) ? await this.getApiKey() : undefined;
     if (isCustomEndpointMode && !piAuth) {
       this.debug('Custom endpoint mode: no provider credential configured, sending empty API key');
     }
@@ -519,16 +552,7 @@ export class PiAgent extends BaseAgent {
     const child = spawn(nodePath, args, {
       cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: {
-        ...process.env,
-        ...getProxyEnvVars(),
-        ...this.config.envOverrides,
-        ...awsEnv,
-        // Pass session dir for cross-process toolMetadataStore
-        ...(sessionDir ? { CRAFT_SESSION_DIR: sessionDir } : {}),
-        // Propagate debug mode
-        CRAFT_DEBUG: (process.argv.includes('--debug') || process.env.CRAFT_DEBUG === '1') ? '1' : '0',
-      },
+      env: buildPiSubprocessEnv({ envOverrides: this.config.envOverrides, awsEnv, sessionDir }),
     });
 
     this.subprocess = child;
@@ -589,6 +613,8 @@ export class PiAgent extends BaseAgent {
       providerType: this.config.providerType,
       authType: this.config.authType,
       workspaceId: this.config.workspace.id,
+      // The only provider the session may authenticate, also without piAuth (`environment` auth).
+      piAuthProvider: runtime.piAuthProvider,
       piAuth,
       baseUrl: runtime.baseUrl,
       customEndpoint: runtime.customEndpoint,
@@ -1164,6 +1190,9 @@ export class PiAgent extends BaseAgent {
 
     // Detect session MCP tool completions (same pattern as in-process version)
     const eventType = event.type as string;
+    // A retried or recovered run starts again with its own agent_start.
+    if (eventType === 'agent_start') this.agentRunActive = this._isProcessing;
+    else if (eventType === 'agent_end') this.agentRunActive = false;
     // Manual /compact uses an RPC-owned generator rather than the event queue.
     // Its SDK end arrives before compact_result; only the correlated response
     // may report success (including after a timeout/stop discarded the request).
@@ -2060,6 +2089,7 @@ export class PiAgent extends BaseAgent {
     const compactEpoch = this.compactionEpoch;
     // Reset state for new turn
     this._isProcessing = true;
+    this.agentRunActive = false;
     this.abortReason = undefined;
     this.turnAbort = new AbortController();
     this.eventQueue.reset();
@@ -2313,6 +2343,7 @@ export class PiAgent extends BaseAgent {
       yield { type: 'complete' };
     } finally {
       this._isProcessing = false;
+      this.agentRunActive = false;
       if (turnThinkingOverride) {
         try {
           this.send({ type: 'set_thinking_level', level: this._thinkingLevel });
@@ -2454,6 +2485,7 @@ export class PiAgent extends BaseAgent {
 
     this.abortReason = reason;
     this._isProcessing = false;
+    this.agentRunActive = false;
 
     // Reject all pending permissions
     for (const [, pending] of this.pendingPermissions) {
@@ -2489,16 +2521,17 @@ export class PiAgent extends BaseAgent {
     this.send({ type: 'abort' });
   }
 
+  /** Only while the turn's agent run is active (see agentRunActive); otherwise the session layer queues. */
+  override canSteerNow(): boolean {
+    return this._isProcessing && this.agentRunActive && !!this.subprocess && !this.isCompactionInFlight();
+  }
+
   /**
    * Redirect mid-stream via Pi SDK's steer().
    * Delivers the message after the current tool finishes, skips remaining
    * queued tools, and continues with full context intact.
    * Events flow through the existing generator — no abort needed.
    */
-  override canSteerNow(): boolean {
-    return this._isProcessing && !!this.subprocess && !this.isCompactionInFlight();
-  }
-
   override redirect(message: string): boolean {
     if (this.isCompactionInFlight()) {
       // A manual /compact owns this turn: no agent loop is running to consume a

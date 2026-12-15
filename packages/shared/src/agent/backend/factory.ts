@@ -48,6 +48,7 @@ import type {
   BackendModelFetchCredentials,
   BackendProviderOptions,
   BackendResolutionContext,
+  ConnectionTestResult,
   ProviderDriver,
   ResolvedBackendConfig,
   StoredConnectionValidationResult,
@@ -687,12 +688,14 @@ export async function testBackendConnection(args: {
   provider: AgentProvider;
   apiKey: string;
   model: string;
+  /** `model` is the provider default: a driver may move on to the provider's next preferred models. */
+  allowModelFallback?: boolean;
   baseUrl?: string;
   hostRuntime: BackendHostRuntimeContext;
   timeoutMs?: number;
   allowEmptyApiKey?: boolean;
   connection?: Pick<LlmConnection, 'providerType' | 'piAuthProvider' | 'customEndpoint'>;
-}): Promise<{ success: boolean; error?: string }> {
+}): Promise<ConnectionTestResult> {
   const trimmedKey = args.apiKey.trim();
   if (!trimmedKey && !args.allowEmptyApiKey) {
     return { success: false, error: 'API key is required' };
@@ -740,6 +743,7 @@ export async function testBackendConnection(args: {
         provider: args.provider,
         apiKey: trimmedKey,
         model: testModel,
+        allowModelFallback: args.allowModelFallback,
         baseUrl: args.baseUrl,
         connection: args.connection,
         hostRuntime: args.hostRuntime,
@@ -758,7 +762,9 @@ export async function testBackendConnection(args: {
         session: { id: `test-${now}`, workspaceRootPath: cwd, createdAt: 0, lastUsedAt: 0 },
         isHeadless: true,
         miniModel: testModel,
-        envOverrides: args.provider === 'anthropic'
+        // Only the key under test: an endpoint or token another session left in process.env
+        // would decide the result otherwise.
+        connectionEnv: args.provider === 'anthropic'
           ? {
             ANTHROPIC_API_KEY: trimmedKey,
             ...(args.baseUrl?.trim() ? { ANTHROPIC_BASE_URL: args.baseUrl.trim() } : {}),

@@ -22,6 +22,7 @@ import {
   Zap,
   Inbox,
   Globe,
+  Folder,
   FolderOpen,
   Cake,
   Calendar,
@@ -130,6 +131,11 @@ import { APP_EVENTS, AGENT_EVENTS, type AutomationFilterKind, AUTOMATION_TYPE_TO
 import { useAutomations } from "@/hooks/useAutomations"
 import { useProjects } from "@/hooks/useProjects"
 import { usePages } from "@/hooks/usePages"
+import { usePageGroups } from "@/hooks/usePageGroups"
+import { pageGroupsAtom } from "@/atoms/pages"
+import type { LoadedPage } from "@craft-agent/shared/pages/types"
+import { buildPagesLayout } from "@/components/pages/groups/page-groups"
+import { SidebarPagesDnd, sidebarPageRowDnd, sidebarGroupRowDnd, SIDEBAR_PAGES_ROOT_DND } from "@/components/pages/groups/SidebarPagesDnd"
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog"
 import { PanelHeader } from "./PanelHeader"
 import { FabNewChat } from "./FabNewChat"
@@ -150,6 +156,7 @@ import {
 } from "./panel-constants"
 import { hasOpenOverlay } from "@/lib/overlay-detection"
 import { clearSourceIconCaches } from "@/lib/icon-cache"
+import { moveSessionsToProject, undoProjectMove, type ProjectCommandSender } from "@/lib/project-move"
 import { dispatchFocusInputEvent } from "./input/focus-input-events"
 
 /**
@@ -628,24 +635,47 @@ function AppShellContent({
   const {
     automations, automationTestResults,
     automationPendingDelete, pendingDeleteAutomation, setAutomationPendingDelete,
-    handleTestAutomation, handleToggleAutomation, handleDuplicateAutomation, handleDeleteAutomation, confirmDeleteAutomation,
+    handleTestAutomation, handleToggleAutomation, handleSetAutomationProject, handleDuplicateAutomation, handleDeleteAutomation, confirmDeleteAutomation,
     getAutomationHistory, handleReplayAutomation,
   } = useAutomations(activeWorkspaceId)
 
   const { projects } = useProjects(activeWorkspaceId)
   const { pages } = usePages(activeWorkspaceId)
+  usePageGroups(activeWorkspaceId)
+  const pageGroups = useAtomValue(pageGroupsAtom)
   const projectMenuOptions = useMemo(
     () => projects.map(p => ({ id: p.config.id, slug: p.config.slug, name: p.config.name, color: p.config.color })),
     [projects],
   )
-  const handleSessionProjectChange = useCallback(async (sessionId: string, projectId: string | null) => {
+  // Single-chat menu and multi-select "Move to Project": the chats nested under the moved ones follow
+  // on the server, so the toast says how many moved and offers to put them all back.
+  const handleSetSessionProjects = useCallback(async (sessionIds: string[], projectId: string | null) => {
+    if (sessionIds.length === 0) return
+    const send: ProjectCommandSender = (sessionId, command) => window.electronAPI.sessionCommand(sessionId, command)
     try {
-      await window.electronAPI.sessionCommand(sessionId, { type: 'setProjectId', projectId })
+      const moved = await moveSessionsToProject(send, sessionIds, projectId)
+      if (!moved?.length) return
+      toast(t('toast.movedChats', { count: moved.length }), {
+        duration: 8000,
+        action: {
+          label: t('toast.undo'),
+          onClick: () => {
+            undoProjectMove(send, moved).catch((err: unknown) => {
+              console.error('[AppShell] Failed to undo the project move:', err)
+              toast.error(t('toast.failedToUpdateProject'))
+            })
+          },
+        },
+      })
     } catch (err) {
       console.error('[AppShell] Failed to update session project:', err)
       toast.error(t('toast.failedToUpdateProject'))
     }
   }, [t])
+
+  const handleSessionProjectChange = useCallback((sessionId: string, projectId: string | null) => {
+    return handleSetSessionProjects([sessionId], projectId)
+  }, [handleSetSessionProjects])
 
   // Whether local MCP servers are enabled (affects stdio source status)
   const [localMcpEnabled, setLocalMcpEnabled] = React.useState(true)
@@ -1432,6 +1462,8 @@ function AppShellContent({
     activeSessionWorkingDirectory,
     labels: displayLabelConfigs,
     onSessionLabelsChange: handleSessionLabelsChange,
+    projectMenuOptions,
+    onSetSessionProjects: handleSetSessionProjects,
     enabledModes,
     sessionStatuses: effectiveSessionStatuses,
     onSessionSourcesChange: handleSessionSourcesChange,
@@ -1445,12 +1477,13 @@ function AppShellContent({
     onChatMatchInfoChange: handleChatMatchInfoChange,
     onTestAutomation: handleTestAutomation,
     onToggleAutomation: handleToggleAutomation,
+    onSetAutomationProject: handleSetAutomationProject,
     onDuplicateAutomation: handleDuplicateAutomation,
     onDeleteAutomation: handleDeleteAutomation,
     automationTestResults,
     getAutomationHistory,
     onReplayAutomation: handleReplayAutomation,
-  }), [contextValue, handleDeleteSession, sources, skills, chatStarters, activeSessionWorkingDirectory, displayLabelConfigs, handleSessionLabelsChange, enabledModes, effectiveSessionStatuses, handleSessionSourcesChange, handleJumpToTaskSessions, isAutoCompact, searchActive, searchQuery, handleChatMatchInfoChange, handleTestAutomation, handleToggleAutomation, handleDuplicateAutomation, handleDeleteAutomation, automationTestResults, getAutomationHistory, handleReplayAutomation])
+  }), [contextValue, handleDeleteSession, sources, skills, chatStarters, activeSessionWorkingDirectory, displayLabelConfigs, handleSessionLabelsChange, projectMenuOptions, handleSetSessionProjects, enabledModes, effectiveSessionStatuses, handleSessionSourcesChange, handleJumpToTaskSessions, isAutoCompact, searchActive, searchQuery, handleChatMatchInfoChange, handleTestAutomation, handleToggleAutomation, handleSetAutomationProject, handleDuplicateAutomation, handleDeleteAutomation, automationTestResults, getAutomationHistory, handleReplayAutomation])
 
   // Persist expanded folders to localStorage (workspace-scoped)
   React.useEffect(() => {
@@ -2086,6 +2119,38 @@ function AppShellContent({
   }, [sessionFilter, labelCounts, activeWorkspace?.id, handleLabelClick, isExpanded, toggleExpanded, openConfigureLabels, handleAddLabel, handleDeleteLabel])
 
 
+  // Pages in the sidebar: the library's groups as folders (collapsible like labels), then the
+  // pages outside every group, in the list's own order.
+  const pageNavItem = (p: LoadedPage) => ({
+    id: `nav:pages:${p.config.id}`,
+    dnd: sidebarPageRowDnd(p.config.id),
+    title: p.config.name,
+    icon: PanelsTopLeft,
+    variant: (isPagesNavigation(navState) && navState.details?.pageSlug === p.config.slug) ? "default" as const : "ghost" as const,
+    onClick: () => navigate(routes.view.pages(p.config.slug)),
+  })
+  const pagesNavLayout = buildPagesLayout(pages, pageGroups, 'given')
+  const pagesNavItems = [
+    ...pagesNavLayout.groups.map(({ group, pages: groupPages }) => {
+      const id = `nav:pages:group:${group.id}`
+      const expanded = isExpanded(id)
+      return {
+        id,
+        title: group.name,
+        label: String(groupPages.length),
+        icon: expanded ? FolderOpen : Folder,
+        variant: "ghost" as const,
+        onClick: () => toggleExpanded(id),
+        expandable: true,
+        expanded,
+        onToggle: () => toggleExpanded(id),
+        dnd: sidebarGroupRowDnd(group.id),
+        items: groupPages.map(pageNavItem),
+      }
+    }),
+    ...pagesNavLayout.ungrouped.map(pageNavItem),
+  ]
+
   // Sidebar navigation (scrolls) and the pinned footer (Settings, What's New — always visible).
   const sidebarLinks: SidebarNavItem[] = [
     // --- Sessions Section ---
@@ -2285,13 +2350,8 @@ function AppShellContent({
       expandable: pages.length > 0,
       expanded: isExpanded('nav:pages'),
       onToggle: () => toggleExpanded('nav:pages'),
-      items: pages.map(p => ({
-        id: `nav:pages:${p.config.id}`,
-        title: p.config.name,
-        icon: PanelsTopLeft,
-        variant: (isPagesNavigation(navState) && navState.details?.pageSlug === p.config.slug) ? "default" as const : "ghost" as const,
-        onClick: () => navigate(routes.view.pages(p.config.slug)),
-      })),
+      dnd: SIDEBAR_PAGES_ROOT_DND,
+      items: pagesNavItems,
     },
     {
       id: "nav:automations",
@@ -2404,19 +2464,21 @@ function AppShellContent({
       >
         <PanelStackContainer
           sidebarSlot={
-            <SidebarPane
-              paneRef={sidebarRef}
-              width={sidebarWidth}
-              focused={sidebarFocused}
-              onKeyDown={handleSidebarKeyDown}
-              links={sidebarLinks}
-              footerLinks={sidebarFooterLinks}
-              getItemProps={getSidebarItemProps}
-              focusedItemId={focusedSidebarItemId}
-              onNewSession={(openInNewWindow) => handleNewChat(openInNewWindow)}
-              newSessionLabel={t("session.newSession")}
-              newSessionHotkey={newChatHotkey}
-            />
+            <SidebarPagesDnd workspaceId={activeWorkspaceId}>
+              <SidebarPane
+                paneRef={sidebarRef}
+                width={sidebarWidth}
+                focused={sidebarFocused}
+                onKeyDown={handleSidebarKeyDown}
+                links={sidebarLinks}
+                footerLinks={sidebarFooterLinks}
+                getItemProps={getSidebarItemProps}
+                focusedItemId={focusedSidebarItemId}
+                onNewSession={(openInNewWindow) => handleNewChat(openInNewWindow)}
+                newSessionLabel={t("session.newSession")}
+                newSessionHotkey={newChatHotkey}
+              />
+            </SidebarPagesDnd>
           }
           sidebarWidth={effectiveSidebarAndNavigatorHidden ? 0 : (isSidebarVisible ? sidebarWidth : 0)}
           navigatorSlot={
@@ -2586,6 +2648,8 @@ function AppShellContent({
                 onAutomationClick={handleAutomationSelect}
                 onTestAutomation={handleTestAutomation}
                 onToggleAutomation={handleToggleAutomation}
+                onSetAutomationProject={handleSetAutomationProject}
+                projects={projectMenuOptions}
                 onDuplicateAutomation={handleDuplicateAutomation}
                 onDeleteAutomation={handleDeleteAutomation}
                 selectedAutomationId={isAutomationsNavigation(navState) && navState.details ? navState.details.automationId : null}

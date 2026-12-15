@@ -19,10 +19,36 @@ import {
 // ============================================================
 
 /**
- * Parse an error message from a connection test into a user-friendly string.
+ * Where `testBackendConnection` (shared `agent/backend/factory.ts`, `withStderrContext`)
+ * appends the Pi subprocess's stderr to a failed test's error.
  */
-export function parseTestConnectionError(msg: string): string {
-  const lower = msg.toLowerCase()
+const SUBPROCESS_STDERR_MARKER = '\n--- subprocess stderr'
+
+/** Phrases providers use for a rejected key (Google answers an invalid key with a 400). */
+const INVALID_KEY_PHRASES = [
+  '401', 'unauthorized', 'authentication',
+  'api key not valid', 'api_key_invalid', 'invalid api key', 'invalid_api_key', 'incorrect api key', 'invalid x-api-key',
+]
+
+/** The model an error names: Google's `models/<id>` and quota `model: <id>`, else `fallback`. */
+function modelNamedIn(message: string, fallback: string | undefined): string | undefined {
+  const named = /\bmodels\/([A-Za-z0-9][\w.-]*)/.exec(message)?.[1]
+    ?? /\bmodel:\s*([A-Za-z0-9][\w.-]*)/.exec(message)?.[1]
+  const model = named ?? fallback
+  return model?.startsWith('pi/') ? model.slice(3) : model
+}
+
+/**
+ * Parse an error message from a connection test into a user-friendly string.
+ * `context.model` is the model the test used, named in model errors so the user can tell
+ * them from a key problem (craft-agents-oss#1191).
+ */
+export function parseTestConnectionError(msg: string, context: { model?: string } = {}): string {
+  // Classify the provider's error alone: the subprocess log after it can hold errors of
+  // earlier attempts, and any "404" and "model" in it turned other failures into
+  // "Model not found".
+  const primary = msg.split(SUBPROCESS_STDERR_MARKER)[0] ?? msg
+  const lower = primary.toLowerCase()
 
   if (lower.includes('econnrefused') || lower.includes('enotfound') || lower.includes('fetch failed')) {
     return 'Cannot connect to API server. Check the URL and ensure the server is running.'
@@ -30,14 +56,23 @@ export function parseTestConnectionError(msg: string): string {
   if (lower.includes('no api key found for')) {
     return 'Provider mismatch during setup. Select a provider preset in Craft Agents Backend API Key mode, or use Anthropic API Key mode for arbitrary compatible endpoints.'
   }
-  if (lower.includes('401') || lower.includes('unauthorized') || lower.includes('authentication')) {
+  if (INVALID_KEY_PHRASES.some(phrase => lower.includes(phrase))) {
     return 'Invalid API key'
   }
   if (lower.includes('404') && lower.includes('model')) {
-    return 'Model not found. Check the model name and try again.'
+    const model = modelNamedIn(primary, context.model)
+    return model
+      ? `Model "${model}" not found. The API key was accepted, but this model isn't available to it.`
+      : 'Model not found. Check the model name and try again.'
   }
   if (lower.includes('404')) {
     return 'API endpoint not found. Check the URL.'
+  }
+  // A quota of 0 is the key's plan leaving the model out (e.g. a free-tier Gemini key), not a
+  // rate limit that passes.
+  if ((lower.includes('429') || lower.includes('quota')) && /\blimit:\s*0\b/.test(lower)) {
+    const model = modelNamedIn(primary, context.model)
+    return `${model ? `Model "${model}"` : 'This model'} has no quota on this API key's plan. Enable billing for the key's project, or use another model.`
   }
   if (lower.includes('429') || lower.includes('rate limit')) {
     return 'Rate limit exceeded. Please try again.'
@@ -46,7 +81,7 @@ export function parseTestConnectionError(msg: string): string {
     return 'API key does not have permission to access this resource'
   }
 
-  return msg.slice(0, 300)
+  return primary.slice(0, 300)
 }
 
 /**
@@ -146,6 +181,81 @@ export async function resolveSetupTestApiKey(
     return { ok: false, error: 'API key is required' }
   }
   return { ok: true, apiKey: trimmed, source: 'input' }
+}
+
+/**
+ * Store an OAuth access token sent with a connection setup.
+ *
+ * The Claude sign-in stores the token with its refresh token and expiry
+ * (`onboarding:exchangeClaudeCode`), then sends the same access token here.
+ * Replacing that entry with the bare token dropped the refresh token and the
+ * expiry, so the connection could not refresh once the token expired. A token
+ * the connection already holds is left as stored; returns whether it stored.
+ * Pure apart from the injected store.
+ */
+export async function storeSetupOAuthToken(
+  store: {
+    getLlmOAuth(slug: string): Promise<{ accessToken: string } | null>
+    setLlmOAuth(slug: string, credentials: { accessToken: string }): Promise<void>
+  },
+  slug: string,
+  accessToken: string,
+): Promise<boolean> {
+  if ((await store.getLlmOAuth(slug))?.accessToken === accessToken) return false
+  await store.setLlmOAuth(slug, { accessToken })
+  return true
+}
+
+/**
+ * Delete the credentials of a deleted connection. The legacy `claude_oauth` slot
+ * goes too when it was the default Claude sign-in: only the default connection
+ * reads the slot (`usesLegacyClaudeOAuthSlot`), so the connection that becomes
+ * the default would otherwise run on the deleted connection's account.
+ * Pure apart from the injected store.
+ */
+export async function deleteConnectionCredentials(
+  store: {
+    deleteLlmCredentials(slug: string): Promise<void>
+    delete(id: { type: 'claude_oauth' }): Promise<boolean>
+  },
+  connection: { slug: string; providerType: string; authType: string },
+  wasDefault: boolean,
+): Promise<void> {
+  await store.deleteLlmCredentials(connection.slug)
+  if (wasDefault && connection.providerType === 'anthropic' && connection.authType === 'oauth') {
+    await store.delete({ type: 'claude_oauth' })
+  }
+}
+
+/**
+ * The default moved away from a Claude sign-in connection: the legacy `claude_oauth`
+ * slot goes with it. Only the default connection reads the slot
+ * (`usesLegacyClaudeOAuthSlot`), so the new default would otherwise run on the
+ * previous one's account once no other connection has credentials of its own
+ * (e.g. after the previous default is deleted). A previous default that ran on the
+ * slot (`previousUsedSlot`, read before the switch) and has no entry of its own
+ * keeps those credentials in its own entry. Pure apart from the injected store.
+ */
+export async function releaseLegacyClaudeSlot(
+  store: {
+    getClaudeOAuthCredentials(): Promise<{ accessToken: string; refreshToken?: string; expiresAt?: number } | null>
+    getLlmOAuth(slug: string): Promise<{ accessToken: string } | null>
+    setLlmOAuth(slug: string, credentials: { accessToken: string; refreshToken?: string; expiresAt?: number }): Promise<void>
+    delete(id: { type: 'claude_oauth' }): Promise<boolean>
+  },
+  previousDefault: { slug: string; providerType: string; authType: string } | null,
+  previousUsedSlot: boolean,
+  newDefaultSlug: string,
+): Promise<void> {
+  if (!previousDefault || previousDefault.slug === newDefaultSlug) return
+  if (previousDefault.providerType !== 'anthropic' || previousDefault.authType !== 'oauth') return
+  const legacy = await store.getClaudeOAuthCredentials()
+  if (!legacy?.accessToken) return
+  if (previousUsedSlot && !(await store.getLlmOAuth(previousDefault.slug))?.accessToken) {
+    const { accessToken, refreshToken, expiresAt } = legacy
+    await store.setLlmOAuth(previousDefault.slug, { accessToken, refreshToken, expiresAt })
+  }
+  await store.delete({ type: 'claude_oauth' })
 }
 
 /**

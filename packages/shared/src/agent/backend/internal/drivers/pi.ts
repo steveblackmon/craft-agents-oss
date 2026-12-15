@@ -1,7 +1,10 @@
-import type { ProviderDriver, DriverTestConnectionArgs } from '../driver-types.ts';
+import type { ProviderDriver, DriverTestConnectionArgs, ConnectionTestResult } from '../driver-types.ts';
 import type { ModelDefinition } from '../../../../config/models.ts';
 import { getAllPiModels, getPiModelsForAuthProvider } from '../../../../config/models-pi.ts';
 import { getPiProviderBaseUrl } from '../../../../config/models-pi.ts';
+import { PI_PREFERRED_DEFAULTS, preferredModelRank, sortPiModelsByPreference } from '../../../../config/llm-connections.ts';
+import { toPiProviderId } from '../../../../config/pi-provider-ids.ts';
+import { testGoogleAiStudioKey } from './google-ai-studio-test.ts';
 
 // ── Copilot model types ────────────────────────────────────────────────
 type RawCopilotModel = {
@@ -216,6 +219,31 @@ async function testAnthropicCompatible(
   }
 }
 
+/**
+ * Models a setup test may try for the provider, in order: the one asked for, then (when it
+ * is only the provider default) the provider's preferred models its catalog lists. Never a
+ * model outside PI_PREFERRED_DEFAULTS, since the one that passes becomes the default.
+ */
+export function setupTestModelCandidates(
+  piAuthProvider: string,
+  model: string,
+  allowModelFallback: boolean | undefined,
+): string[] {
+  const preferred = PI_PREFERRED_DEFAULTS[toPiProviderId(piAuthProvider)] ?? [];
+  const fallbacks = allowModelFallback
+    ? sortPiModelsByPreference(getPiModelsForAuthProvider(piAuthProvider), piAuthProvider)
+      .map(m => m.id)
+      .filter(id => preferredModelRank(id, preferred) >= 0)
+    : [];
+  const seen = new Set<string>();
+  return [model, ...fallbacks].filter(id => {
+    const bare = id.startsWith('pi/') ? id.slice(3) : id;
+    if (seen.has(bare)) return false;
+    seen.add(bare);
+    return true;
+  });
+}
+
 export const piDriver: ProviderDriver = {
   provider: 'pi',
   buildRuntime: ({ context, providerOptions, resolvedPaths }) => ({
@@ -246,15 +274,17 @@ export const piDriver: ProviderDriver = {
     // Copilot OAuth: fetch models directly from the Copilot API via HTTP.
     // Uses the GitHub OAuth token (our refreshToken) to exchange for a
     // Copilot API token, then queries GET /models for the live model list.
+    // Both lists come back in Craft's preference order: a refresh that drops the
+    // connection's default model falls back to the first one.
     const copilotGitHubToken = credentials.oauthRefreshToken || credentials.oauthAccessToken;
     if (connection.piAuthProvider === 'github-copilot' && copilotGitHubToken) {
       const models = await fetchCopilotModels(copilotGitHubToken, timeoutMs);
-      return { models };
+      return { models: sortPiModelsByPreference(models, connection.piAuthProvider) };
     }
 
     // All other Pi providers: use static Pi SDK model registry
     const models = connection.piAuthProvider
-      ? getPiModelsForAuthProvider(connection.piAuthProvider)
+      ? sortPiModelsByPreference(getPiModelsForAuthProvider(connection.piAuthProvider), connection.piAuthProvider)
       : getAllPiModels();
 
     if (models.length === 0) {
@@ -265,7 +295,7 @@ export const piDriver: ProviderDriver = {
 
     return { models };
   },
-  testConnection: async (args: DriverTestConnectionArgs): Promise<{ success: boolean; error?: string } | null> => {
+  testConnection: async (args: DriverTestConnectionArgs): Promise<ConnectionTestResult | null> => {
     const piAuthProvider = args.connection?.piAuthProvider;
     if (!piAuthProvider) {
       // No provider hint — fall back to generic subprocess path
@@ -287,6 +317,21 @@ export const piDriver: ProviderDriver = {
         modelBaseUrl = (match as { baseUrl?: string }).baseUrl;
       }
     } catch { /* ignore — fall through to subprocess */ }
+
+    // Google AI Studio: direct calls on exactly the candidate models, with Google's own
+    // key-vs-model errors (see google-ai-studio-test.ts).
+    if (modelApi === 'google-generative-ai') {
+      const baseUrl = args.baseUrl?.trim() || modelBaseUrl || getPiProviderBaseUrl(piAuthProvider);
+      if (!baseUrl) {
+        return { success: false, error: 'Could not determine API endpoint for provider' };
+      }
+      return testGoogleAiStudioKey({
+        apiKey: args.apiKey,
+        baseUrl,
+        models: setupTestModelCandidates(piAuthProvider, args.model, args.allowModelFallback),
+        timeoutMs: args.timeoutMs,
+      });
+    }
 
     if (modelApi !== 'anthropic-messages') {
       // Non-Anthropic API types need the full Pi SDK — let factory.ts handle it

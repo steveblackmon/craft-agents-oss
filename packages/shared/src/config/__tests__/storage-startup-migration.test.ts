@@ -117,6 +117,89 @@ describe('startup migration (integration)', () => {
     expect(connection.authType).toBe('api_key')
   })
 
+  // The Pi SDK had no models for 'openai-eu'/'openai-us', so these connections were saved without any.
+  it('gives a stored OpenAI EU connection without models the OpenAI models and default', () => {
+    const { configDir, workspaceRoot, configPath } = setupWorkspaceConfigDir()
+
+    writeRootConfig(configPath, workspaceRoot, [
+      {
+        slug: 'pi-api-key',
+        name: 'OpenAI EU',
+        providerType: 'pi',
+        authType: 'api_key',
+        piAuthProvider: 'openai-eu',
+        baseUrl: 'https://eu.api.openai.com/v1',
+        createdAt: Date.now(),
+        models: [],
+        defaultModel: '',
+      },
+    ])
+
+    runMigration(configDir)
+
+    const connection = readPiApiKeyConnection(configPath)
+    expect(connection.piAuthProvider).toBe('openai-eu')
+    expect(connection.baseUrl).toBe('https://eu.api.openai.com/v1')
+    expect([...getModelIds(connection)].sort()).toEqual(getPiModelsForAuthProvider('openai').map(m => m.id).sort())
+    expect(connection.defaultModel).toBe('pi/gpt-6.2-astra')
+  })
+
+  // craft-agents-oss#1191: Google shut down Gemini 2.5 Flash/Pro on 2026-12-01.
+  it("moves a hand-picked Google tier list off the shut-down Gemini 2.5 models to Google's replacements", () => {
+    const { configDir, workspaceRoot, configPath } = setupWorkspaceConfigDir()
+
+    writeRootConfig(configPath, workspaceRoot, [
+      {
+        slug: 'pi-api-key',
+        name: 'Craft Agents Backend (Google AI Studio)',
+        providerType: 'pi',
+        authType: 'api_key',
+        piAuthProvider: 'google',
+        modelSelectionMode: 'userDefined3Tier',
+        createdAt: Date.now(),
+        models: ['pi/gemini-2.5-pro', 'pi/gemini-2.5-flash', 'pi/gemini-2.5-flash-lite'],
+        defaultModel: 'pi/gemini-2.5-pro',
+      },
+    ])
+
+    runMigration(configDir)
+
+    const connection = readPiApiKeyConnection(configPath)
+    expect(connection.modelSelectionMode).toBe('userDefined3Tier')
+    expect(connection.models).toEqual(['pi/gemini-3.8-flash', 'pi/gemini-3.5-flash-lite', 'pi/gemini-2.5-flash-lite'])
+    expect(connection.defaultModel).toBe('pi/gemini-3.8-flash')
+  })
+
+  it('gives an auto-synced Google connection on Gemini 2.5 Flash the replacement with its own catalog entry', () => {
+    const { configDir, workspaceRoot, configPath } = setupWorkspaceConfigDir()
+    const storedCatalog = [
+      { id: 'pi/gemini-2.5-flash', name: 'Gemini 2.5 Flash', shortName: 'Flash', description: 'google model via Craft Agents Backend', provider: 'pi', contextWindow: 1048576, supportsThinking: true },
+      ...getPiModelsForAuthProvider('google').filter(m => m.id !== 'pi/gemini-2.5-flash'),
+    ]
+
+    writeRootConfig(configPath, workspaceRoot, [
+      {
+        slug: 'pi-api-key',
+        name: 'Craft Agents Backend (Google AI Studio)',
+        providerType: 'pi',
+        authType: 'api_key',
+        piAuthProvider: 'google',
+        modelSelectionMode: 'automaticallySyncedFromProvider',
+        createdAt: Date.now(),
+        models: storedCatalog,
+        defaultModel: 'pi/gemini-2.5-flash',
+      },
+    ])
+
+    runMigration(configDir)
+
+    const connection = readPiApiKeyConnection(configPath)
+    expect(connection.defaultModel).toBe('pi/gemini-3.5-flash-lite')
+    expect(getModelIds(connection)).not.toContain('pi/gemini-2.5-flash')
+    const replacement = connection.models.find((m: any) => m.id === 'pi/gemini-3.5-flash-lite')
+    expect(replacement.name).toBe('Gemini 3.5 Flash Lite')
+  })
+
   it('preserves userDefined3Tier model subsets during startup migration', () => {
     const { configDir, workspaceRoot, configPath } = setupWorkspaceConfigDir()
     const userDefinedModels = ['pi/claude-opus-4-6', 'pi/claude-sonnet-4-6', 'pi/claude-haiku-4-5']
